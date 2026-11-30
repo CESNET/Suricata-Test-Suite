@@ -12,6 +12,7 @@ import warnings
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
+from enum import Enum, auto
 from pathlib import Path
 from time import sleep, time
 from typing import (
@@ -67,6 +68,13 @@ class Pcap(NamedTuple):
 
     path: Path
     weight: int | float
+
+
+class RunMode(Enum):
+    """Traffic replay termination condition."""
+
+    DURATION = auto()
+    SINGLE_PASS = auto()
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,7 +162,8 @@ class BaseTrexClientManager:
     pcaps: list[Pcap]
     profile_pcaps: ClassVar[list[Pcap]] = []
     multiplier: float = 1.0
-    duration: int | None
+    duration: int
+    run_mode: RunMode = RunMode.DURATION
     # set by the `_init_*` dispatch at the end of `__init__`
     trex_version: str  # pyright: ignore[reportUninitializedInstanceVariable]
     _state: StlState | AstfState | StfState
@@ -635,13 +644,16 @@ class BaseTrexClientManager:
         """
 
         logger.debug(
-            "Starting TRex traffic: mode=%s multiplier=%s duration=%s blocking=%s",
+            "Starting TRex traffic: mode=%s multiplier=%s duration=%s "
+            "run_mode=%s blocking=%s",
             self.trex_request.mode.name,
             self.multiplier,
             self.duration,
+            self.run_mode.name,
             blocking,
         )
 
+        traffic_start = time()
         burst_start = switch_on_mode(
             self.trex_request.mode,
             self._stl_run,
@@ -656,8 +668,12 @@ class BaseTrexClientManager:
         if blocking:
             self.wait_on_traffic()
 
-        if burst_start is not None and run_info is not None:
-            run_info.transmit_seconds = time() - burst_start
+        if run_info is not None and (
+            burst_start is not None or self.run_mode is RunMode.SINGLE_PASS
+        ):
+            run_info.transmit_seconds = time() - (
+                burst_start if burst_start is not None else traffic_start
+            )
 
         logger.debug("TRex traffic finished")
 
@@ -698,10 +714,9 @@ class BaseTrexClientManager:
                 on_measurement_start=on_measurement_start,
                 run_info=run_info,
             )
-        self._stl_run_duration(
+        return self._stl_run_duration(
             client, heatup=heatup, on_measurement_start=on_measurement_start
         )
-        return None
 
     def _stl_run_burst(
         self,
@@ -783,12 +798,12 @@ class BaseTrexClientManager:
         *,
         heatup: int,
         on_measurement_start: Callable[[], None] | None,
-    ) -> None:
-        """Replay for a duration, or exactly once when duration is None."""
+    ) -> float:
+        """Replay for a duration, or exactly once in single-pass mode."""
         pcap = self.pcaps[0]
         start = time()
-        elapsed = 0
-        while self.duration is None or elapsed < self.duration:
+        elapsed = 0.0
+        while self.run_mode is RunMode.SINGLE_PASS or elapsed < self.duration:
             push_args: dict[str, Any] = {
                 "pcap_filename": str(self.get_remote_data_path(pcap.path)),
                 "ports": [0],
@@ -796,12 +811,12 @@ class BaseTrexClientManager:
                 "speedup": self.multiplier,
                 "count": 1,
             }
-            if self.duration is not None:
+            if self.run_mode is RunMode.DURATION:
                 push_args["duration"] = int(self.duration - elapsed)
             try:
                 client.push_remote(**push_args)
             except TRexError:
-                if self.duration is None:
+                if self.run_mode is RunMode.SINGLE_PASS:
                     # single-pass replay needs a successful push
                     raise
                 # wait if port was not cleared yet
@@ -810,8 +825,9 @@ class BaseTrexClientManager:
             if elapsed >= heatup and on_measurement_start is not None:
                 on_measurement_start()
                 on_measurement_start = None
-            if self.duration is None:
+            if self.run_mode is RunMode.SINGLE_PASS:
                 break
+        return start
 
     def _astf_run(
         self,
@@ -821,8 +837,8 @@ class BaseTrexClientManager:
         on_measurement_start: Callable[[], None] | None,
         run_info: RunInfo | None,
     ) -> float | None:
-        if self.duration is None:
-            raise ValueError("ASTF mode requires a duration")
+        if self.run_mode is not RunMode.DURATION:
+            raise ValueError("ASTF mode supports only duration-based replay")
         self._astf.server.start()
         self._astf.client.start(duration=self.duration)
         self._mark_measurement_start(blocking, heatup, on_measurement_start)
@@ -836,8 +852,8 @@ class BaseTrexClientManager:
         on_measurement_start: Callable[[], None] | None,
         run_info: RunInfo | None,
     ) -> float | None:
-        if self.duration is None:
-            raise ValueError("STF mode requires a duration")
+        if self.run_mode is not RunMode.DURATION:
+            raise ValueError("STF mode supports only duration-based replay")
         if self.duration < 30:
             warnings.warn(
                 UserWarning(
