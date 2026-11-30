@@ -17,6 +17,7 @@ import logging
 from conftest import fmt_bytes, fmt_thousands
 from util.suricata_manager import Suricata_manager, SuriDown
 from util.suri_util import RunInfo, save_stats, TestInfo
+from assets.trex.traffic_profiles.trex_client_manager import RunMode
 
 logger = logging.getLogger(__name__)
 
@@ -50,8 +51,14 @@ class TestRun:
         self.params = _apply_cli_overrides(params, request)
         self.request = request
 
-    def _before_traffic(self, multiplier: float, duration: int):
-        """Prepare TRex before suricata starts (e.g. reset)."""
+    def _before_traffic(
+        self,
+        multiplier: float,
+        duration: int,
+        pcap: str | None = None,
+        single_pass: bool = False,
+    ):
+        """Prepare traffic generation before Suricata starts."""
 
     def _run_traffic(self, multiplier: float, duration: int, run_info: RunInfo):
         """Generate traffic. Suricata is already running."""
@@ -60,11 +67,22 @@ class TestRun:
     def _collect_stats(self, run_info: RunInfo):
         """Attach TRex stats to *run_info* after traffic completes."""
 
-    def execute(self, multiplier: float, duration: int | None = None):
+    def execute(
+        self,
+        multiplier: float = 1.0,
+        duration: int | None = None,
+        pcap: str | None = None,
+        single_pass: bool = False,
+    ):
+        """Run one traffic and statistics collection cycle.
+
+        With ``single_pass=True``, STL replays the selected pcap exactly once
+        instead of falling back to the configured traffic duration.
+        """
         if duration is None:
             duration = self.test_info.traffic_duration
 
-        self._before_traffic(multiplier, duration)
+        self._before_traffic(multiplier, duration, pcap, single_pass)
 
         try:
             self.suri_daemon.start()
@@ -107,9 +125,24 @@ class TrexTestRun(TestRun):
         super().__init__(suri_daemon, test_info, params, request)
         self.trex_client = trex_client
 
-    def _before_traffic(self, multiplier: float, duration: int):
+    def _before_traffic(
+        self,
+        multiplier: float,
+        duration: int,
+        pcap: str | None = None,
+        single_pass: bool = False,
+    ):
+        if single_pass and self.trex_client.trex_request.burst is not None:
+            raise ValueError(
+                "Single-pass replay cannot be combined with --trex-stl-burst."
+            )
+        if pcap is not None:
+            self.trex_client.set_pcap(pcap)
         self.trex_client.multiplier = multiplier
         self.trex_client.duration = duration
+        self.trex_client.run_mode = (
+            RunMode.SINGLE_PASS if single_pass else RunMode.DURATION
+        )
         self.trex_client.prepare()
 
     def _run_traffic(self, multiplier: float, duration: int, run_info: RunInfo):

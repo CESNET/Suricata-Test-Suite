@@ -12,6 +12,7 @@ import warnings
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
+from enum import Enum, auto
 from pathlib import Path
 from time import sleep, time
 from typing import (
@@ -67,6 +68,13 @@ class Pcap(NamedTuple):
 
     path: Path
     weight: int | float
+
+
+class RunMode(Enum):
+    """Traffic replay termination condition."""
+
+    DURATION = auto()
+    SINGLE_PASS = auto()
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,6 +163,7 @@ class BaseTrexClientManager:
     profile_pcaps: ClassVar[list[Pcap]] = []
     multiplier: float = 1.0
     duration: int
+    run_mode: RunMode = RunMode.DURATION
     # set by the `_init_*` dispatch at the end of `__init__`
     trex_version: str  # pyright: ignore[reportUninitializedInstanceVariable]
     _state: StlState | AstfState | StfState
@@ -212,6 +221,7 @@ class BaseTrexClientManager:
         self.pcaps = [
             Pcap(self.PCAP_PATH_PREFIX / p.path, p.weight) for p in self.profile_pcaps
         ]
+        self._available_pcaps = deepcopy(self.pcaps)
 
         if len(self.pcaps) < 1:
             raise ValueError("self.pcaps must contain at least one pcap")
@@ -234,8 +244,6 @@ class BaseTrexClientManager:
             target_vlan=target_vlan,
         )
 
-        self._available_pcaps = deepcopy(self.pcaps)
-
     # --- mode-specific initialization -------------------------------------
 
     def _init_stl(
@@ -257,31 +265,20 @@ class BaseTrexClientManager:
         parent_dir_path = self.get_remote_data_path(Path(""))
         mkdir_remote(parent_dir_path, self.trex_request.hostname)
 
-        # Merge first, then apply the VLAN edit to the single final pcap.
-        if len(self.pcaps) > 1:
-            local_paths = [p.path for p in self.pcaps]
-            weights = [float(p.weight) for p in self.pcaps]
-            merged_path = get_merged_pcap(local_paths, weights)
-            self.pcaps = [Pcap(merged_path, sum(weights))]
-
-        assert len(self.pcaps) == 1
-        pcap = self.pcaps[0]
-
+        # Tag each source before merging so later single-pcap selections are
+        # also VLAN-tagged. Keep the original paths for change_pcaps().
         if target_vlan != 0:
-            vlan_path = Path(edit_vlan(str(pcap.path), target_vlan))
-            self.pcaps = [Pcap(vlan_path, pcap.weight)]
-            pcap = self.pcaps[0]
+            self.pcaps = [
+                Pcap(Path(edit_vlan(str(pcap.path), target_vlan)), pcap.weight)
+                for pcap in self.pcaps
+            ]
 
-        logger.info("Uploading pcap to TRex server. This might take a while.")
-        pcap_remote_path = self.get_remote_data_path(pcap.path)
-        send_to_remote(
-            pcap.path,
-            self.trex_request.hostname,
-            pcap_remote_path,
-            force=self.trex_request.force_pcap_upload,
+        self._prepare_stl_pcaps()
+
+        return StlState(
+            generator=stl_generator,
+            remote_pcap=self.get_remote_data_path(self.pcaps[0].path),
         )
-
-        return StlState(generator=stl_generator, remote_pcap=pcap_remote_path)
 
     def _init_astf(
         self,
@@ -415,12 +412,12 @@ class BaseTrexClientManager:
         """
         return Path(f"/opt/trex/{self.trex_version}/pcaps") / local_path.name
 
-    def change_pcaps(self, pcaps: list[Pcap]):
-        """
-        Change selected PCAPs without uploading them to the remote.
-        Profiles and configuration files are rebuilt automatically.
+    def change_pcaps(self, pcaps: list[Pcap]) -> None:
+        """Select a subset of the original profile pcaps.
 
-        `pcaps` has to be a subset of PCAPs with which TRex was initialized.
+        STL uploads newly selected pcaps and merges multiple selections. STF
+        rebuilds and uploads its profile. ASTF uses the selection directly
+        when building its next profile.
         """
         if not pcaps:
             raise ValueError("`pcaps` cannot be empty")
@@ -432,9 +429,29 @@ class BaseTrexClientManager:
 
         self.pcaps = pcaps
 
-        if self.trex_request.mode == TrexMode.STF:
+        if self.trex_request.mode == TrexMode.STL:
+            self._prepare_stl_pcaps()
+        elif self.trex_request.mode == TrexMode.STF:
             assert isinstance(self._state, StfState)
             self._state.remote_profile = self._refresh_stf_profile()
+
+    def _prepare_stl_pcaps(self) -> None:
+        """Merge selected STL pcaps when necessary, then upload the result."""
+        if len(self.pcaps) > 1:
+            local_paths = [p.path for p in self.pcaps]
+            weights = [float(p.weight) for p in self.pcaps]
+            merged_path = get_merged_pcap(local_paths, weights)
+            self.pcaps = [Pcap(merged_path, sum(weights))]
+
+        assert len(self.pcaps) == 1
+        pcap = self.pcaps[0]
+        logger.info("Uploading pcap to TRex server. This might take a while.")
+        send_to_remote(
+            pcap.path,
+            self.trex_request.hostname,
+            self.get_remote_data_path(pcap.path),
+            force=self.trex_request.force_pcap_upload,
+        )
 
     def get_astf_profile(self, multiplier: float) -> trex_astf_profile.ASTFProfile:
         """
@@ -556,6 +573,23 @@ class BaseTrexClientManager:
 
         return profile_remote_path
 
+    def set_pcap(self, pcap: str | Path) -> None:
+        """Restrict traffic to one pcap from the original profile."""
+        requested = Path(pcap)
+        selected = [
+            original
+            for original in self._available_pcaps
+            if original.path.name == requested.name
+        ]
+        if not selected:
+            raise ValueError(
+                f"'{pcap}' is not one of this profile's pcaps: "
+                f"{[p.path.name for p in self._available_pcaps]}"
+            )
+
+        self.change_pcaps(selected)
+        logger.debug("TRex traffic restricted to pcap: %s", selected[0].path.name)
+
     # --- traffic lifecycle: props, prepare, run, wait, stop ---------------
 
     def prepare(self) -> None:
@@ -610,13 +644,16 @@ class BaseTrexClientManager:
         """
 
         logger.debug(
-            "Starting TRex traffic: mode=%s multiplier=%s duration=%s blocking=%s",
+            "Starting TRex traffic: mode=%s multiplier=%s duration=%s "
+            "run_mode=%s blocking=%s",
             self.trex_request.mode.name,
             self.multiplier,
             self.duration,
+            self.run_mode.name,
             blocking,
         )
 
+        traffic_start = time()
         burst_start = switch_on_mode(
             self.trex_request.mode,
             self._stl_run,
@@ -631,8 +668,12 @@ class BaseTrexClientManager:
         if blocking:
             self.wait_on_traffic()
 
-        if burst_start is not None and run_info is not None:
-            run_info.transmit_seconds = time() - burst_start
+        if run_info is not None and (
+            burst_start is not None or self.run_mode is RunMode.SINGLE_PASS
+        ):
+            run_info.transmit_seconds = time() - (
+                burst_start if burst_start is not None else traffic_start
+            )
 
         logger.debug("TRex traffic finished")
 
@@ -673,10 +714,9 @@ class BaseTrexClientManager:
                 on_measurement_start=on_measurement_start,
                 run_info=run_info,
             )
-        self._stl_run_duration(
+        return self._stl_run_duration(
             client, heatup=heatup, on_measurement_start=on_measurement_start
         )
-        return None
 
     def _stl_run_burst(
         self,
@@ -758,28 +798,36 @@ class BaseTrexClientManager:
         *,
         heatup: int,
         on_measurement_start: Callable[[], None] | None,
-    ) -> None:
-        """Replay the pcap in a loop for `self.duration` seconds."""
+    ) -> float:
+        """Replay for a duration, or exactly once in single-pass mode."""
         pcap = self.pcaps[0]
         start = time()
-        elapsed = 0
-        while elapsed < self.duration:
+        elapsed = 0.0
+        while self.run_mode is RunMode.SINGLE_PASS or elapsed < self.duration:
+            push_args: dict[str, Any] = {
+                "pcap_filename": str(self.get_remote_data_path(pcap.path)),
+                "ports": [0],
+                "ipg_usec": self.BASE_IPG_USEC / pcap.weight,
+                "speedup": self.multiplier,
+                "count": 1,
+            }
+            if self.run_mode is RunMode.DURATION:
+                push_args["duration"] = int(self.duration - elapsed)
             try:
-                client.push_remote(
-                    pcap_filename=str(self.get_remote_data_path(pcap.path)),
-                    ports=[0],
-                    ipg_usec=self.BASE_IPG_USEC / pcap.weight,
-                    speedup=self.multiplier,
-                    count=1,
-                    duration=int(self.duration - elapsed),
-                )
+                client.push_remote(**push_args)
             except TRexError:
+                if self.run_mode is RunMode.SINGLE_PASS:
+                    # single-pass replay needs a successful push
+                    raise
                 # wait if port was not cleared yet
                 sleep(0.05)
             elapsed = time() - start
             if elapsed >= heatup and on_measurement_start is not None:
                 on_measurement_start()
                 on_measurement_start = None
+            if self.run_mode is RunMode.SINGLE_PASS:
+                break
+        return start
 
     def _astf_run(
         self,
@@ -789,6 +837,8 @@ class BaseTrexClientManager:
         on_measurement_start: Callable[[], None] | None,
         run_info: RunInfo | None,
     ) -> float | None:
+        if self.run_mode is not RunMode.DURATION:
+            raise ValueError("ASTF mode supports only duration-based replay")
         self._astf.server.start()
         self._astf.client.start(duration=self.duration)
         self._mark_measurement_start(blocking, heatup, on_measurement_start)
@@ -802,6 +852,8 @@ class BaseTrexClientManager:
         on_measurement_start: Callable[[], None] | None,
         run_info: RunInfo | None,
     ) -> float | None:
+        if self.run_mode is not RunMode.DURATION:
+            raise ValueError("STF mode supports only duration-based replay")
         if self.duration < 30:
             warnings.warn(
                 UserWarning(
