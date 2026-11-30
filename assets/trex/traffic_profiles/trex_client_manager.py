@@ -212,6 +212,7 @@ class BaseTrexClientManager:
         self.pcaps = [
             Pcap(self.PCAP_PATH_PREFIX / p.path, p.weight) for p in self.profile_pcaps
         ]
+        self._available_pcaps = deepcopy(self.pcaps)
 
         if len(self.pcaps) < 1:
             raise ValueError("self.pcaps must contain at least one pcap")
@@ -233,8 +234,6 @@ class BaseTrexClientManager:
             target_mac=target_mac,
             target_vlan=target_vlan,
         )
-
-        self._available_pcaps = deepcopy(self.pcaps)
 
     # --- mode-specific initialization -------------------------------------
 
@@ -265,25 +264,12 @@ class BaseTrexClientManager:
                 for pcap in self.pcaps
             ]
 
-        if len(self.pcaps) > 1:
-            local_paths = [p.path for p in self.pcaps]
-            weights = [float(p.weight) for p in self.pcaps]
-            merged_path = get_merged_pcap(local_paths, weights)
-            self.pcaps = [Pcap(merged_path, sum(weights))]
+        self._prepare_stl_pcaps()
 
-        assert len(self.pcaps) == 1
-        pcap = self.pcaps[0]
-
-        logger.info("Uploading pcap to TRex server. This might take a while.")
-        pcap_remote_path = self.get_remote_data_path(pcap.path)
-        send_to_remote(
-            pcap.path,
-            self.trex_request.hostname,
-            pcap_remote_path,
-            force=self.trex_request.force_pcap_upload,
+        return StlState(
+            generator=stl_generator,
+            remote_pcap=self.get_remote_data_path(self.pcaps[0].path),
         )
-
-        return StlState(generator=stl_generator, remote_pcap=pcap_remote_path)
 
     def _init_astf(
         self,
@@ -441,20 +427,22 @@ class BaseTrexClientManager:
             self._state.remote_profile = self._refresh_stf_profile()
 
     def _prepare_stl_pcaps(self) -> None:
-        """Upload selected STL pcaps and merge them when necessary."""
-        for pcap in self.pcaps:
-            send_to_remote(
-                pcap.path,
-                self.trex_request.hostname,
-                self.get_remote_data_path(pcap.path),
-                force=self.trex_request.force_pcap_upload,
-            )
-
+        """Merge selected STL pcaps when necessary, then upload the result."""
         if len(self.pcaps) > 1:
             local_paths = [p.path for p in self.pcaps]
             weights = [float(p.weight) for p in self.pcaps]
             merged_path = get_merged_pcap(local_paths, weights)
             self.pcaps = [Pcap(merged_path, sum(weights))]
+
+        assert len(self.pcaps) == 1
+        pcap = self.pcaps[0]
+        logger.info("Uploading pcap to TRex server. This might take a while.")
+        send_to_remote(
+            pcap.path,
+            self.trex_request.hostname,
+            self.get_remote_data_path(pcap.path),
+            force=self.trex_request.force_pcap_upload,
+        )
 
     def get_astf_profile(self, multiplier: float) -> trex_astf_profile.ASTFProfile:
         """
