@@ -305,10 +305,10 @@ Examples:
 ### rss (functional)
 
 Functional test in `functional_tests/rss/` that verifies RSS (Receive Side Scaling) flow-to-queue
-placement on a multi-queue DPDK interface. Suricata uses the test-local `functional_tests/rss/suricata.yaml`
-(symmetric L3+L4 RSS hash, multiple RX queues); placement is asserted on the per-worker packet
-counts from `eve-stats.json` (queue id = worker name minus interface suffix, e.g. `W#02`
-of `W#02-0000:3b:00.1`).
+placement on a multi-queue DPDK interface. Its `test_settings.json` configures the shared Suricata
+configuration for a symmetric L3+L4 RSS hash, multiple RX queues, and cumulative per-worker stats.
+Placement is asserted on the per-worker packet counts from `eve-stats.json` (queue id = worker name
+minus interface suffix, e.g. `W#02` of `W#02-0000:3b:00.1`).
 
 The test is parametrized by stage, so each stage is a separate pytest node and can be run
 (and selected) in isolation:

@@ -4,9 +4,12 @@
             "suricata_settings": {
                 "dpdk.interfaces[0].threads": 4,
                 "dpdk.interfaces[0].interrupt-mode": false,
-                "dpdk.interfaces[0].rss-hash-functions": "0x3ffc",
+                "dpdk.interfaces[0].rss-hash-functions": 16380,
                 "dpdk.interfaces[0].copy-mode": "none",
-                "dpdk.interfaces[0].copy-iface": "none"
+                "dpdk.interfaces[0].copy-iface": "none",
+                "outputs[1].types[0].stats.totals": true,
+                "outputs[1].types[0].stats.threads": true,
+                "outputs[1].types[0].stats.deltas": false
             }
         },
         "tests": [
