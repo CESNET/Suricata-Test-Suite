@@ -52,11 +52,15 @@ class TestRun:
         self.request = request
 
     def _before_traffic(
-        self, multiplier: float, duration: int | None, pcap: str | None = None
+        self,
+        multiplier: float,
+        duration: int,
+        pcap: str | None = None,
+        single_pass: bool = False,
     ):
-        """Prepare TRex before Suricata starts (select pcap, reset)."""
+        """Prepare traffic generation before Suricata starts."""
 
-    def _run_traffic(self, multiplier: float, duration: int | None, run_info: RunInfo):
+    def _run_traffic(self, multiplier: float, duration: int, run_info: RunInfo):
         """Generate traffic. Suricata is already running."""
         raise NotImplementedError("subclass must implement _run_traffic")
 
@@ -75,11 +79,6 @@ class TestRun:
         With ``single_pass=True``, STL replays the selected pcap exactly once
         instead of falling back to the configured traffic duration.
         """
-        if single_pass and self.trex_client.trex_request.burst is not None:
-            raise ValueError(
-                "Single-pass replay cannot be combined with --trex-stl-burst."
-            )
-
         if duration is None:
             duration = self.test_info.traffic_duration
 
@@ -129,10 +128,14 @@ class TrexTestRun(TestRun):
     def _before_traffic(
         self,
         multiplier: float,
-        duration: int | None,
+        duration: int,
         pcap: str | None = None,
         single_pass: bool = False,
     ):
+        if single_pass and self.trex_client.trex_request.burst is not None:
+            raise ValueError(
+                "Single-pass replay cannot be combined with --trex-stl-burst."
+            )
         if pcap is not None:
             self.trex_client.set_pcap(pcap)
         self.trex_client.multiplier = multiplier
@@ -142,7 +145,7 @@ class TrexTestRun(TestRun):
         )
         self.trex_client.prepare()
 
-    def _run_traffic(self, multiplier: float, duration: int | None, run_info: RunInfo):
+    def _run_traffic(self, multiplier: float, duration: int, run_info: RunInfo):
         # sample TRex's own counters at the measurement-window start
         def on_measurement_start():
             run_info.trex_tx_packets_at_start = self.trex_client.get_tx_packets()
