@@ -3,6 +3,13 @@
         "tests": [
             {
                 "test_name": "test_https_simple_norules",
+                "settings": {
+                    "suricata_settings": {
+                        "flow-timeouts.tcp.new": 10,
+                        "flow-timeouts.tcp.established": 30,
+                        "flow-timeouts.tcp.closed": 10
+                    }
+                },
                 "servers": [
                     {
                         "server_name": "claret",
@@ -42,6 +49,13 @@
             },
             {
                 "test_name": "test_https_simple_rules",
+                "settings": {
+                    "suricata_settings": {
+                        "flow-timeouts.tcp.new": 10,
+                        "flow-timeouts.tcp.established": 30,
+                        "flow-timeouts.tcp.closed": 10
+                    }
+                },
                 "servers": [
                     {
                         "server_name": "claret",
