@@ -244,6 +244,12 @@ To run a specific test function, use syntax with -f [rules/norules]:
 ./pytest_start.sh -s claret -d http_simple -t 60 -p 0000:3b:00.0 -f rules
 ```
 
+For ASTF runs, `aggregated.json` includes `trex_tx_pps` and `suricata_rx_pps`,
+calculated from the packet counters and measured transmit window. The window
+starts when the TRex counters are sampled after heatup and ends before generator
+shutdown. DPDK receive counts exclude capture errors. These rates are zero when
+no transmit duration is available.
+
 ---
 
 ### pcap_replay

@@ -13,6 +13,7 @@ import jq
 import logging
 import time
 import os.path
+import re
 
 import matplotlib.pyplot as plt
 
@@ -40,6 +41,14 @@ class MultiplierNotFoundError(Exception):
     """Custom exception raised when binary search fails to find a suitable multiplier."""
 
     pass
+
+
+SHUTDOWN_STATS_PATTERN = re.compile(
+    r"Notice: device: (?P<interface>\S+): packets: (?P<packets>\d+), "
+    r"drops: (?P<drops>\d+) \((?P<drop_rate>\d+(?:\.\d+)?)%\), "
+    r"invalid chksum: (?P<invalid_checksums>\d+)"
+    r"(?: \[LiveDeviceListClean:util-device\.c:\d+\])?"
+)
 
 
 @dataclass(frozen=True)
@@ -89,16 +98,56 @@ def put_last_stats_into_file(source_file: str, output_file: str):
         new_file.write(get_last_stats_line(source_file))
 
 
+def get_shutdown_capture_stats(file: str) -> dict[str, dict[str, int | float]]:
+    """Read the final native capture counters for each interface.
+
+    These counters cover Suricata's entire capture lifetime, including heatup.
+    """
+    stats: dict[str, dict[str, int | float]] = {}
+    with open(file) as log_file:
+        for line in log_file:
+            match = SHUTDOWN_STATS_PATTERN.search(line)
+            if match is None:
+                continue
+
+            values = match.groupdict()
+            interface = values.pop("interface")
+            stats[interface] = {
+                "packets": int(values["packets"]),
+                "drops": int(values["drops"]),
+                "drop_rate": float(values["drop_rate"]),
+                "invalid_checksums": int(values["invalid_checksums"]),
+            }
+
+    return stats
+
+
+def _received_packets(stats: dict[str, Any]) -> int:
+    capture = stats.get("capture", {})
+    packets = capture.get("packets")
+    if packets is None:
+        return int(stats["decoder"]["pkts"])
+
+    errors = capture.get("rx_errors")
+    if errors is None:
+        dpdk = capture.get("dpdk", {})
+        errors = sum(
+            int(dpdk.get(key, 0)) for key in ("imissed", "ierrors", "no_mbufs")
+        )
+    received = int(packets) - int(errors)
+    if received < 0:
+        raise ValueError("Capture receive errors exceed total packets")
+    return received
+
+
 def get_rx_packets_from_file(file: str, skip=0) -> int:
     json_loaded = json.loads(get_last_stats_line(file))
-    pkts = jq.compile(".stats.decoder.pkts").input(json_loaded).first()
-
-    try:
-        skipped = get_rx_packets_until(file, skip)
-        logger.debug("Ignored %d packets", skipped)
-        return int(pkts) - skipped
-    except ValueError:
-        return 0
+    pkts = _received_packets(json_loaded["stats"])
+    skipped = get_rx_packets_until(file, skip)
+    logger.debug("Ignored %d packets", skipped)
+    if skipped > pkts:
+        raise ValueError("Capture packet counters decreased during the run")
+    return pkts - skipped
 
 
 def get_rx_bytes_from_file(file: str, skip=0) -> int:
@@ -121,19 +170,13 @@ def get_rx_packets_until(file: str, until: int) -> int:
 
     json_loaded = json_file.read()
     output = (
-        jq.compile(
-            f"select(.stats.uptime >= {until})"
-            "| [.] | first"
-            "| {total: .stats.decoder.pkts, missed: .stats.capture.dpdk.imissed}"
-        )
+        jq.compile(f"select(.stats.uptime >= {until}) | .stats")
         .input_text(json_loaded)
         .first()
     )
-
-    try:
-        return int(output["total"]) - int(output["missed"])
-    except ValueError:
-        return 0
+    if output is None:
+        raise ValueError(f"No Suricata statistics found at or after uptime {until}")
+    return _received_packets(output)
 
 
 def get_rx_bytes_until(file: str, until: int) -> int:
@@ -280,6 +323,10 @@ def save_suricata_stats(request, output_dir: str):
     suricata_output_eve_stats_path = os.path.join(output_dir, "eve-stats.json")
     copy_content(suricata_tmp_eve_stats_path, suricata_output_eve_stats_path)
 
+    suricata_tmp_log_path = os.path.join(suricata_tmp_stats_path, "suricata.log")
+    suricata_output_log_path = os.path.join(output_dir, "suricata.log")
+    copy_content(suricata_tmp_log_path, suricata_output_log_path)
+
 
 def save_trex_stats(run_info: RunInfo, output_dir: str):
     logger.debug("Saving TRex stats to %s", output_dir)
@@ -317,21 +364,34 @@ def save_aggregated_stats(
         transmit_seconds = 0
     else:
         transmit_seconds = test_info.traffic_duration
+    trex_tx_packets = (
+        run_info.trex_pretty_stats["opackets"] - run_info.trex_tx_packets_at_start
+    )
+    trex_tx_bytes = (
+        run_info.trex_pretty_stats["obytes"] - run_info.trex_tx_bytes_at_start
+    )
+    suricata_rx_packets = get_rx_packets_from_file(eve_stats_path, skip=delay_time)
+
     output: dict = {
         "event": "test_results",
         "trex_multiplier": run_info.multiplier,
         "transmit_seconds": transmit_seconds,
-        "suricata_rx_packets": get_rx_packets_from_file(
-            eve_stats_path, skip=delay_time
-        ),
+        "suricata_rx_packets": suricata_rx_packets,
         "suricata_rx_bytes": get_rx_bytes_from_file(eve_stats_path, skip=delay_time),
         "suricata_rte_flow_filtered_packets": get_flow_filtered_packets_from_file(
             eve_stats_path, skip=delay_time
         ),
-        "trex_tx_packets": run_info.trex_pretty_stats["opackets"]
-        - run_info.trex_tx_packets_at_start,
-        "trex_tx_bytes": run_info.trex_pretty_stats["obytes"]
-        - run_info.trex_tx_bytes_at_start,
+        "trex_tx_packets": trex_tx_packets,
+        "trex_tx_bytes": trex_tx_bytes,
+        "trex_tx_pps": (
+            trex_tx_packets / transmit_seconds if transmit_seconds > 0 else 0.0
+        ),
+        "suricata_rx_pps": (
+            suricata_rx_packets / transmit_seconds if transmit_seconds > 0 else 0.0
+        ),
+        "suricata_capture": get_shutdown_capture_stats(
+            os.path.join(suri_stats_path, "suricata.log")
+        ),
         "parameters": out_params,
     }
 
@@ -484,11 +544,14 @@ def get_drop_rate():
         if trex_tx == 0:
             raise DropRateError("TRex sent 0 packets, cannot calculate drop rate.")
 
-        drop_rate = (1.0 - (suricata_rx / trex_tx)) * 100.0
+        if suricata_rx > trex_tx:
+            raise DropRateError(
+                f"Suricata received {suricata_rx:,} packets, more than the "
+                f"{trex_tx:,} packets transmitted by TRex; cannot calculate "
+                "drop rate from inconsistent counters."
+            )
 
-        if drop_rate < 0:
-            return 0.0
-        return float(drop_rate)
+        return (1.0 - (suricata_rx / trex_tx)) * 100.0
 
     except DropRateError:
         raise

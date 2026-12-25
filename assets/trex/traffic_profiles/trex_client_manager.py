@@ -628,11 +628,12 @@ class BaseTrexClientManager:
             run_info=run_info,
         )
 
-        if blocking:
-            self.wait_on_traffic()
+        traffic_end = self.wait_on_traffic() if blocking else None
 
         if burst_start is not None and run_info is not None:
-            run_info.transmit_seconds = time() - burst_start
+            run_info.transmit_seconds = (
+                traffic_end if traffic_end is not None else time()
+            ) - burst_start
 
         logger.debug("TRex traffic finished")
 
@@ -732,7 +733,7 @@ class BaseTrexClientManager:
         *,
         burst_start: float,
         burst_duration: float,
-        pps: float,
+        pps: float | None = None,
     ) -> None:
         """Sample TRex's own tx rate at fractions of the burst duration."""
         sample_fracs = (0.10, 0.35, 0.65, 0.90)
@@ -746,9 +747,9 @@ class BaseTrexClientManager:
         run_info.trex_tx_pps_at_start = samples[0]
         run_info.trex_tx_pps_samples = samples
         logger.debug(
-            "Mid-burst tx rate samples: %s pps (expected %.2f pps, multiplier %s)",
+            "Mid-burst tx rate samples: %s pps (expected %s pps, multiplier %s)",
             ", ".join(f"{s:.2f}" for s in samples),
-            pps,
+            f"{pps:.2f}" if pps is not None else "unspecified",
             self.multiplier,
         )
 
@@ -791,8 +792,18 @@ class BaseTrexClientManager:
     ) -> float | None:
         self._astf.server.start()
         self._astf.client.start(duration=self.duration)
+        traffic_start = time()
         self._mark_measurement_start(blocking, heatup, on_measurement_start)
-        return None
+        if not blocking:
+            return None
+        measurement_start = (
+            time() if on_measurement_start is not None else traffic_start
+        )
+        if run_info is not None:
+            self._sample_burst_pps(
+                run_info, burst_start=traffic_start, burst_duration=self.duration
+            )
+        return measurement_start
 
     def _stf_run(
         self,
@@ -819,11 +830,11 @@ class BaseTrexClientManager:
         self._mark_measurement_start(blocking, heatup, on_measurement_start)
         return None
 
-    def wait_on_traffic(self) -> None:
+    def wait_on_traffic(self) -> float | None:
         """
         Block until all traffic has been sent and stop the TRex generators.
         """
-        switch_on_mode(
+        return switch_on_mode(
             self.trex_request.mode,
             self._stl_wait_on_traffic,
             self._astf_wait_on_traffic,
@@ -834,9 +845,11 @@ class BaseTrexClientManager:
         self._stl.generator.wait_on_traffic()
         self.stop()
 
-    def _astf_wait_on_traffic(self) -> None:
+    def _astf_wait_on_traffic(self) -> float:
         self._astf.client.wait_on_traffic()
+        traffic_end = time()
         self.stop()
+        return traffic_end
 
     def _stf_wait_on_traffic(self) -> None:
         start = time()
