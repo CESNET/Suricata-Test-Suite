@@ -78,8 +78,8 @@ class TestRun:
         finally:
             try:
                 self.suri_daemon.stop()
-            except SuriDown:
-                pytest.fail("Suricata was down.")
+            except SuriDown as exc:
+                pytest.fail(f"Suricata shutdown or statistics collection failed: {exc}")
 
         self._collect_stats(run_info)
         run_info.suricata_start_delay = self.suri_daemon.last_start_delay

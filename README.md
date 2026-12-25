@@ -244,6 +244,12 @@ To run a specific test function, use syntax with -f [rules/norules]:
 ./pytest_start.sh -s claret -d http_simple -t 60 -p 0000:3b:00.0 -f rules
 ```
 
+For ASTF runs, `aggregated.json` includes `trex_tx_pps` and `suricata_rx_pps`,
+calculated from the packet counters and measured transmit window. The window
+starts when the TRex counters are sampled after heatup and ends before generator
+shutdown. DPDK receive counts exclude capture errors. These rates are zero when
+no transmit duration is available.
+
 ---
 
 ### pcap_replay
@@ -529,6 +535,9 @@ pytest ... --suricata-set detect.profile=low stream.reassembly.depth=2mb
 
 ## 7. Test execution flow
 
+The base Suricata configuration is selected in this order: `--suricata-cfg`,
+`suricata.yaml` in the test's directory, then `default_suricata.yaml`.
+
 For each `param.py` combination (e.g., `params0`, `params1`), and for each multiplier defined in `test_settings.json`:
 
 1. **Setup** (conftest.py) — Allocate hugepages on the Suricata server, bind NIC to the appropriate driver (vfio-pci for DPDK, ethtool for AF_PACKET).
@@ -537,9 +546,13 @@ For each `param.py` combination (e.g., `params0`, `params1`), and for each multi
 4. **Start TRex** — Client and server begin traffic exchange at the current multiplier rate.
 5. **Wait** — Traffic runs for the configured duration (`--traffic-duration`).
 6. **Stop TRex** — Stop traffic generation.
-7. **Stop Suricata** — Send SIGTERM, wait for graceful shutdown, fetch `eve.json` statistics.
+7. **Stop Suricata** — Send SIGTERM, wait for shutdown, then copy and validate the final statistics.
 8. **Save results** — Record throughput statistics for this multiplier.
 9. **Repeat** — Move to the next multiplier.
+
+Shutdown and the subsequent wait for a stable, nonempty `eve-stats.json` each have
+a 30-second polling deadline. The copied file must contain a valid statistics
+record. File stability alone does not establish that the record is final.
 
 Progress is printed during execution:
 
