@@ -535,6 +535,9 @@ pytest ... --suricata-set detect.profile=low stream.reassembly.depth=2mb
 
 ## 7. Test execution flow
 
+The base Suricata configuration is selected in this order: `--suricata-cfg`,
+`suricata.yaml` in the test's directory, then `default_suricata.yaml`.
+
 For each `param.py` combination (e.g., `params0`, `params1`), and for each multiplier defined in `test_settings.json`:
 
 1. **Setup** (conftest.py) — Allocate hugepages on the Suricata server, bind NIC to the appropriate driver (vfio-pci for DPDK, ethtool for AF_PACKET).
