@@ -543,9 +543,13 @@ For each `param.py` combination (e.g., `params0`, `params1`), and for each multi
 4. **Start TRex** — Client and server begin traffic exchange at the current multiplier rate.
 5. **Wait** — Traffic runs for the configured duration (`--traffic-duration`).
 6. **Stop TRex** — Stop traffic generation.
-7. **Stop Suricata** — Send SIGTERM, wait for graceful shutdown, fetch `eve.json` statistics.
+7. **Stop Suricata** — Send SIGTERM, wait for shutdown, then copy and validate the final statistics.
 8. **Save results** — Record throughput statistics for this multiplier.
 9. **Repeat** — Move to the next multiplier.
+
+Shutdown and the subsequent wait for a stable, nonempty `eve-stats.json` each have
+a 30-second polling deadline. The copied file must contain a valid statistics
+record. File stability alone does not establish that the record is final.
 
 Progress is printed during execution:
 

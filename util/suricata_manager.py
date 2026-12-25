@@ -8,13 +8,14 @@ Copyright: (C) 2023 - 2026 CESNET, z.s.p.o.
 SPDX-License-Identifier: BSD-3-Clause
 """
 
+import json
 import logging
 import os
 import time
 import os.path
 
 from lbr_testsuite.executable import executable, remote_executor, ExecutableProcessError
-from util.suri_util import is_running
+from util.suri_util import get_last_stats_line, is_running
 from typing import List
 
 logger = logging.getLogger(__name__)
@@ -107,6 +108,7 @@ class Suricata_manager:
         self._change_remote_dir_permissions()
 
         self.last_start_delay: int = 0
+        self.stats_ready = False
 
     def addfinalizer(self, request):
         request.addfinalizer(self.kill)
@@ -262,49 +264,27 @@ class Suricata_manager:
         logger.debug("Previous Suricata instance finished")
 
     def start(self) -> None:
-        """Remove Suricata PID file and local and remote
-        eve.json/eve-stats.json statistic files and start Suricata as a daemon
-        on remote machine.
-        """
-
+        """Remove stale state and start Suricata as a daemon remotely."""
+        self.stats_ready = False
         self._wait_for_clean_start()
 
-        process_destroy_pid = executable.Tool(
-            f"rm -f {self._pid_file}", sudo=True, executor=self.host_executor
-        )
-        process_destroy_pid.run()
-        time.sleep(2)
-
-        process_destroy_eve = executable.Tool(
-            f"rm -f {os.path.join(self.log_dir, 'eve.json')}",
+        remote_stats = [
+            os.path.join(self.log_dir, filename)
+            for filename in ("eve.json", "eve-stats.json", "suricata.log")
+        ]
+        process_destroy_remote_stats = executable.Tool(
+            f"rm -f {self._pid_file} {' '.join(remote_stats)}",
             sudo=True,
             executor=self.host_executor,
         )
-        process_destroy_eve.run()
-        time.sleep(2)
+        process_destroy_remote_stats.run()
 
-        process_destroy_eve_stats = executable.Tool(
-            f"rm -f {os.path.join(self.log_dir, 'eve-stats.json')}",
-            sudo=True,
-            executor=self.host_executor,
-        )
-        process_destroy_eve_stats.run()
-        time.sleep(2)
-
-        proces_destroy_suricata_log = executable.Tool(
-            f"rm -f {os.path.join(self.log_dir, 'suricata.log')} || true",
-            sudo=True,
-            executor=self.host_executor,
-        )
-        proces_destroy_suricata_log.run()
-        time.sleep(2)
-
+        local_stats_dir = os.path.join(self.local_tmp_stats, f"suricata-{self.user}")
         process_destroy_tmp_files = executable.Tool(
-            f"rm -rf {self.local_tmp_stats}/suricata-{self.user}",
+            f"rm -rf {local_stats_dir}",
             sudo=True,
         )
         process_destroy_tmp_files.run()
-        time.sleep(2)
 
         suri_cmd = f"suricata -c {self.conf_file} -l {self.log_dir} -S {self.rules_file} -D --{self.capture_mode} --pidfile {self._pid_file}"
         logger.info("Starting Suricata: %s", suri_cmd)
@@ -316,10 +296,42 @@ class Suricata_manager:
         else:
             logger.debug("Suricata started asynchronously")
 
+    def _wait_for_stats_file(self) -> None:
+        """Wait for a stable, nonempty EVE stats file after shutdown."""
+        stats_path = os.path.join(self.log_dir, "eve-stats.json")
+        process_stats_size = executable.Tool(
+            f"stat -c %s {stats_path}",
+            sudo=True,
+            executor=self.host_executor,
+            failure_verbosity="no-error",
+        )
+
+        previous_size = -1
+        stable_checks = 0
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                stdout, _ = process_stats_size.run()
+                current_size = int(stdout.strip())
+            except (ExecutableProcessError, ValueError):
+                current_size = -1
+
+            if current_size > 0 and current_size == previous_size:
+                stable_checks += 1
+                if stable_checks >= 2:
+                    return
+            else:
+                stable_checks = 0
+            previous_size = current_size
+            time.sleep(1)
+
+        raise SuriDown("Suricata statistics file did not stabilize within 30 seconds")
+
     def stop(self) -> None:
-        """Get PID of running Suricata and kill it with SIGTERM.
-        Fetch remote files onto local machine.
-        """
+        """Stop Suricata gracefully and fetch its final statistics."""
+        if self.stats_ready:
+            return
+
         proccess_get_pid = executable.Tool(
             "pidof suricata",
             sudo=True,
@@ -327,8 +339,8 @@ class Suricata_manager:
             failure_verbosity="no-error",
         )
 
-        not_killed = True
-        while not_killed:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
             try:
                 suri_pid, _ = proccess_get_pid.run()
 
@@ -353,8 +365,11 @@ class Suricata_manager:
                     logger.error("Suricata did not stop gracefully")
                     raise SuriDown
 
-                not_killed = False
+                break
+        else:
+            raise SuriDown("Suricata did not stop within 30 seconds")
 
+        self._wait_for_stats_file()
         logger.debug(
             "Copying Suricata logs from %s:%s to local %s",
             self.host_server,
@@ -365,3 +380,15 @@ class Suricata_manager:
             f"rsync -r {self.user}@{self.host_server}:{self.log_dir}/ {self.local_tmp_stats}/suricata-{self.user}/"
         )
         process_copy_result_to_local.run()
+        stats_path = os.path.join(
+            self.local_tmp_stats, f"suricata-{self.user}", "eve-stats.json"
+        )
+        try:
+            stats = json.loads(get_last_stats_line(stats_path))
+            if not isinstance(stats.get("stats"), dict):
+                raise ValueError("Missing stats object")
+        except (OSError, ValueError) as exc:
+            raise SuriDown(
+                f"Invalid Suricata statistics in {stats_path}: {exc}"
+            ) from exc
+        self.stats_ready = True
